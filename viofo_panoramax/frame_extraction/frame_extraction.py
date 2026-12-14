@@ -5,11 +5,9 @@ from typing import Optional
 import av
 import dateutil
 from PIL import Image, ExifTags
-from PIL.TiffImagePlugin import IFDRational
 
 from .nvtk_mp42gpx import process_file
-from ..gps2exifutil import decimal_to_ifd_dms, datetime_to_ifd_timestamp
-from ..model import GPSSnapshot
+from ..gps2exifutil import GPSSnapshot
 
 GPS_LAG_SECONDS = -1.75
 
@@ -18,28 +16,12 @@ def apply_exif(img: Image, gps_dt: datetime.datetime, gps: GPSSnapshot, rear: bo
 
     gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
 
-    # https://www.chiark.greenend.org.uk/doc/libimage-exiftool-perl/html/TagNames/GPS.html
-    gps_ifd[ExifTags.GPS.GPSLatitudeRef] = gps.latitude.hemisphere
-    gps_ifd[ExifTags.GPS.GPSLatitude] = decimal_to_ifd_dms(float(gps.latitude))
-
-    gps_ifd[ExifTags.GPS.GPSLongitudeRef] = gps.longitude.hemisphere
-    gps_ifd[ExifTags.GPS.GPSLongitude] = decimal_to_ifd_dms(float(gps.longitude))
-
-    gps_ifd[ExifTags.GPS.GPSTimeStamp] = datetime_to_ifd_timestamp(gps_dt)
-    gps_ifd[ExifTags.GPS.GPSDateStamp] = gps_dt.strftime("%Y:%m:%d")
-
-    # TODO: verify if null check is needed for speed, i put one here previously but not sure why. would rather it breaks.
-    gps_ifd[ExifTags.GPS.GPSSpeedRef] = 'N' # for knots
-    gps_ifd[ExifTags.GPS.GPSSpeed] = IFDRational(
-            gps.speed_kts / float(0.514444))  # we lose precision here! undoing fix_speed().
-
-    bearing = gps.bearing
+    # todo: fix this jank. we shouldn't be writing to this object!
+    gps.__dict__['datetime'] = gps_dt
     if rear:
-        bearing = (bearing + 180) % 360
+        gps.__dict__['bearing'] = (gps.bearing + 180) % 360
 
-    # TODO: verify if null check is needed for bearing, i put one here previously but not sure why. would rather it breaks.
-    gps_ifd[ExifTags.GPS.GPSImgDirectionRef] = 'T' # true north (this is an assumption)
-    gps_ifd[ExifTags.GPS.GPSImgDirection] = IFDRational(bearing)
+    gps_ifd.update(gps.as_exif_gps_ifd)
 
     return exif
 
