@@ -1,64 +1,45 @@
 import datetime
-import io
 import os
-import sys
 from typing import Optional
 
-from PIL import Image, ExifTags
 import av
 import dateutil
-import ffmpeg
+from PIL import Image, ExifTags
 from PIL.TiffImagePlugin import IFDRational
 
-from nvtk_mp42gpx import process_file, generate_gpx
+from .nvtk_mp42gpx import process_file
+from ..gps2exifutil import decimal_to_ifd_dms, datetime_to_ifd_timestamp
+from ..model import GPSSnapshot
 
 GPS_LAG_SECONDS = -1.75
 
-def deg_min_sec(value: float):
-    """Convert a decimal degree float into EXIF's (deg, min, sec) rational triple."""
-    value = abs(value)
-    d = int(value)
-    m_float = (value - d) * 60
-    m = int(m_float)
-    s = (m_float - m) * 60
-    return (
-        IFDRational(d, 1),
-        IFDRational(m, 1),
-        IFDRational(int(round(s * 100)), 100),
-    )
-
-def apply_exif(img: Image, gps_dt: datetime.datetime, gps: dict, rear: bool = False):
+def apply_exif(img: Image, gps_dt: datetime.datetime, gps: GPSSnapshot, rear: bool = False):
     exif: Image.Exif = img.getexif()
 
     gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
 
     # https://www.chiark.greenend.org.uk/doc/libimage-exiftool-perl/html/TagNames/GPS.html
-    gps_ifd[ExifTags.GPS.GPSLatitudeRef] = gps['Loc']['Lat']['Hemi']
-    gps_ifd[ExifTags.GPS.GPSLatitude] = deg_min_sec(gps['Loc']['Lat']['Float'])
+    gps_ifd[ExifTags.GPS.GPSLatitudeRef] = gps.latitude.hemisphere
+    gps_ifd[ExifTags.GPS.GPSLatitude] = decimal_to_ifd_dms(float(gps.latitude))
 
-    gps_ifd[ExifTags.GPS.GPSLongitudeRef] = gps['Loc']['Lon']['Hemi']
-    gps_ifd[ExifTags.GPS.GPSLongitude] = deg_min_sec(gps['Loc']['Lon']['Float'])
+    gps_ifd[ExifTags.GPS.GPSLongitudeRef] = gps.longitude.hemisphere
+    gps_ifd[ExifTags.GPS.GPSLongitude] = decimal_to_ifd_dms(float(gps.longitude))
 
-    gps_ifd[ExifTags.GPS.GPSTimeStamp] = (
-        IFDRational(gps_dt.hour, 1),
-        IFDRational(gps_dt.minute, 1),
-        IFDRational(gps_dt.second, 1),
-    )
+    gps_ifd[ExifTags.GPS.GPSTimeStamp] = datetime_to_ifd_timestamp(gps_dt)
     gps_ifd[ExifTags.GPS.GPSDateStamp] = gps_dt.strftime("%Y:%m:%d")
 
-    if gps['Loc']['Speed'] is not None:
-        gps_ifd[ExifTags.GPS.GPSSpeedRef] = 'N'
-        gps_ifd[ExifTags.GPS.GPSSpeed] = IFDRational(
-            gps['Loc']['Speed'] / float(0.514444))  # we lose precision here! undoing fix_speed().
+    # TODO: verify if null check is needed for speed, i put one here previously but not sure why. would rather it breaks.
+    gps_ifd[ExifTags.GPS.GPSSpeedRef] = 'N' # for knots
+    gps_ifd[ExifTags.GPS.GPSSpeed] = IFDRational(
+            gps.speed_kts / float(0.514444))  # we lose precision here! undoing fix_speed().
 
-
-    bearing = gps['Loc']['Bearing']
+    bearing = gps.bearing
     if rear:
         bearing = (bearing + 180) % 360
 
-    if gps['Loc']['Bearing'] is not None:
-        gps_ifd[ExifTags.GPS.GPSImgDirectionRef] = 'T'
-        gps_ifd[ExifTags.GPS.GPSImgDirection] = IFDRational(bearing)
+    # TODO: verify if null check is needed for bearing, i put one here previously but not sure why. would rather it breaks.
+    gps_ifd[ExifTags.GPS.GPSImgDirectionRef] = 'T' # true north (this is an assumption)
+    gps_ifd[ExifTags.GPS.GPSImgDirection] = IFDRational(bearing)
 
     return exif
 
@@ -90,12 +71,12 @@ def extract_image_sequence(video_in_path: str, video_in_path_rear: Optional[str]
 
     print(f"Video start time: {video_start_time}")
 
-    raw_gps_data = [g for g in raw_gps_data if g is not None]
+    raw_gps_data = [GPSSnapshot.from_gps_dict(g) for g in raw_gps_data if g is not None]
 
     last = None
     for gps in raw_gps_data:
         if gps:
-            gps_dt = dateutil.parser.parse(gps['DT']['DT']) + datetime.timedelta(seconds=GPS_LAG_SECONDS)
+            gps_dt = gps.datetime + datetime.timedelta(seconds=GPS_LAG_SECONDS)
 
             # noinspection PyTypeChecker
             if last is not None and gps_dt - last < datetime.timedelta(seconds=1): # skip frames that will yield identically
@@ -139,13 +120,16 @@ def extract_image_sequence(video_in_path: str, video_in_path_rear: Optional[str]
 
             front_exif = apply_exif(img_f, gps_dt, gps)
 
-            img_f.save(f'/Users/oskar/OneDrive/Git/viofo-panoramax/test_footage/frames/{gps_dt.strftime('%Y-%m-%d %H:%M:%S')} {round(gps['Loc']['Lat']['Float'], 3)},{round(gps['Loc']['Lon']['Float'], 3)}F.jpg', exif=front_exif)
+            latlngstr = f"{round(float(gps.latitude), 6)},{round(float(gps.longitude), 6)}"
+
+            img_f.save(f'/Users/oskar/OneDrive/Git/viofo-panoramax/test_footage/frames/{gps_dt.strftime('%Y-%m-%d %H:%M:%S')} {latlngstr}F.jpg', exif=front_exif)
+            print(f"saved http://maps.google.com/?q={latlngstr}")
 
             if r is not None:
                 img_r: Image = r.to_image()
                 rear_exif = apply_exif(img_r, gps_dt, gps)
                 img_r.save(
-                    f'/Users/oskar/OneDrive/Git/viofo-panoramax/test_footage/frames/{gps_dt.strftime('%Y-%m-%d %H:%M:%S')} {round(gps['Loc']['Lat']['Float'], 3)},{round(gps['Loc']['Lon']['Float'], 3)}R.jpg',
+                    f'/Users/oskar/OneDrive/Git/viofo-panoramax/test_footage/frames/{gps_dt.strftime('%Y-%m-%d %H:%M:%S')} {round(gps['Loc']['Lat']['Float'], 6)},{round(gps['Loc']['Lon']['Float'], 6)}R.jpg',
                     exif=rear_exif)
 
 
@@ -167,7 +151,3 @@ def extract_dir(path: str):
 
 
 
-if __name__ == '__main__':
-    PATH = '/Volumes/VOLUME1/DCIM/Movie'
-
-    extract_dir(PATH)
